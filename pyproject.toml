@@ -12,6 +12,7 @@ authors = [
   { name = "Nure Tasnina", email = "tasnina@vt.edu" }
 ]
 requires-python = ">=3.9"
+dependencies = ["numpy", "pandas", "scikit-learn"]
 
 [project.urls]
 Homepage = "https://github.com/Murali-group/graph-split"
