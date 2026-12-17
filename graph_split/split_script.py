@@ -528,41 +528,6 @@ def _record_pairs(records, source_key, target_key):
     return pairs
 
 
-def _split_units(units, fractions, seed):
-    """Assign sorted unique grouping keys to train, validation, and test.
-
-    `units` is an iterable of comparable, hashable keys. `fractions`
-    contains the validated train, validation, and test fractions.
-    Use the integer `seed` to reserve test keys, then use the same seed
-    to reserve validation keys from the remainder.
-
-    Return a dictionary mapping partition names to lists of keys.
-    Raise `ValueError` if the split cannot fill all three partitions.
-    """
-    train, validation, test = fractions
-    units = sorted(set(units))
-    try:
-        remaining, test_positions = train_test_split(
-            list(range(len(units))), test_size=test, random_state=seed
-        )
-        train_local, validation_local = train_test_split(
-            list(range(len(remaining))),
-            test_size=validation / (train + validation),
-            random_state=seed,
-        )
-    except ValueError as error:
-        raise ValueError(
-            f"insufficient input: {len(units)} unique splitting units cannot "
-            f"produce nonempty train/validation/test with {fractions}"
-        ) from error
-
-    return {
-        "train": [units[remaining[i]] for i in train_local],
-        "validation": [units[remaining[i]] for i in validation_local],
-        "test": [units[i] for i in test_positions],
-    }
-
-
 def split_records(
     records, *, group_by="pair", source_key="source", target_key="target",
     fractions=(0.8, 0.1, 0.1), seed=42,
@@ -609,17 +574,32 @@ def split_records(
     for position, pair in enumerate(pairs):
         positions_by_pair[pair].append(position)
     endpoint_index = 1 if group_by == "target" else 0
-    group_keys = {
+    group_by_pair = {
         pair: pair if group_by == "pair" else pair[endpoint_index]
         for pair in positions_by_pair
     }
-    groups = _split_units(group_keys.values(), fractions, seed)
-    owner = {key: name for name, keys in groups.items() for key in keys}
+    units = sorted(set(group_by_pair.values()))
+    train_fraction, validation_fraction, test_fraction = fractions
+    try:
+        remaining, test = train_test_split(units, test_size=test_fraction, random_state=seed)
+        train, validation = train_test_split(
+            remaining, test_size=validation_fraction / (train_fraction + validation_fraction),
+            random_state=seed,
+        )
+    except ValueError as error:
+        raise ValueError(
+            f"insufficient input: {len(units)} unique splitting units cannot "
+            f"produce nonempty train/validation/test with {fractions}"
+        ) from error
+    partition_by_group = {
+        group: name for name, groups in zip(_PARTITIONS, (train, validation, test))
+        for group in groups
+    }
     indices = {name: [] for name in _PARTITIONS}
     for pair, positions in sorted(positions_by_pair.items()):
         if len(positions) > 1:
             positions.sort(key=lambda index: _json.dumps(records[index], sort_keys=True))
-        indices[owner[group_keys[pair]]].extend(positions)
+        indices[partition_by_group[group_by_pair[pair]]].extend(positions)
     _verify_record_split(pairs, indices, group_by)
     return indices
 
@@ -769,12 +749,11 @@ def _candidate_pools(known, groups, allowed_targets):
     known_targets = _collections.defaultdict(set)
     for source, target in known:
         known_targets[source].add(target)
-    if allowed_targets is not None and (
-        set(allowed_targets) != set(_PARTITIONS)
-        or any(set(allowed_targets[name]) != set(groups[name]) for name in _PARTITIONS)
-    ):
-        raise ValueError("allowed_targets must cover every source in every partition")
-    if allowed_targets is not None:
+    if allowed_targets is not None and not callable(allowed_targets):
+        if set(allowed_targets) != set(_PARTITIONS) or any(
+            set(allowed_targets[name]) != set(groups[name]) for name in _PARTITIONS
+        ):
+            raise ValueError("allowed_targets must cover every source in every partition")
         for sources in allowed_targets.values():
             for eligible in sources.values():
                 if not isinstance(eligible, _Collection) or isinstance(eligible, (str, bytes)):
@@ -790,7 +769,9 @@ def _candidate_pools(known, groups, allowed_targets):
         """Return a frozen candidate set for the requested partition and source."""
         eligible = targets[name] - known_targets[source]
         if allowed_targets is not None:
-            eligible.intersection_update(allowed_targets[name][source])
+            targets_for_source = (allowed_targets(name, source) if callable(allowed_targets)
+                                  else allowed_targets[name][source])
+            eligible.intersection_update(targets_for_source)
         return frozenset(eligible)
 
     return candidates
@@ -844,8 +825,9 @@ def _sample_shared_pools(groups, pools, ratio, seed):
                                       joint_mathematically_feasible=feasible)
                 error.availability = availability
                 raise error
-            negatives.extend((source, target)
-                             for target in random.Random(partition_seed).sample(candidates, required))
+            negatives.extend(
+                (source, target) for target in random.Random(partition_seed).sample(candidates, required)
+            )
         result[name] = negatives
         assigned.update(negatives)
     return result, {"availability": availability}
@@ -858,27 +840,36 @@ def _sample_degree_matched(groups, pools, ratio, tolerance, seed, max_edges, max
         rng = random.Random(_sampling_seed(seed, name))
         degrees = _collections.Counter(target for targets in sources.values() for target in targets)
         partition_origins = {}
-        for source, targets in sources.items():
-            available = sorted(target for target in pools(name, source)
-                               if (source, target) not in assigned)
-            candidates, edge_count = {}, 0
-            for target in targets:
-                eligible = [other for other in available
-                            if abs(degrees[other] - degrees[target]) / degrees[target] <= tolerance]
-                if len(eligible) < ratio:
-                    raise SamplingError("insufficient_candidates", name, source, ratio, len(eligible),
-                                        origin=(source, target), degree_tolerance=tolerance)
-                edge_count += len(eligible)
-                if edge_count + len(targets) * ratio > max_edges:
-                    raise SamplingError("resource_limit", name, source, len(targets) * ratio,
-                                        len(eligible), origin=(source, target), limit=max_edges)
-                candidates[target] = eligible
-            matching = _match_degree_slots(candidates, ratio, rng, partition=name,
-                                           source=source, tolerance=tolerance, max_steps=max_steps)
-            for original, replacement in matching:
-                pair = (source, replacement)
-                partition_origins[pair] = (source, original)
-                assigned.add(pair)
+        try:
+            for source, targets in sources.items():
+                available = sorted(target for target in pools(name, source)
+                                   if (source, target) not in assigned)
+                candidates, edge_count = {}, 0
+                for target in targets:
+                    eligible = [other for other in available
+                                if abs(degrees[other] - degrees[target]) / degrees[target] <= tolerance]
+                    if len(eligible) < ratio:
+                        raise SamplingError("insufficient_candidates", name, source, ratio, len(eligible),
+                                            origin=(source, target), degree_tolerance=tolerance)
+                    edge_count += len(eligible)
+                    if edge_count + len(targets) * ratio > max_edges:
+                        raise SamplingError("resource_limit", name, source, len(targets) * ratio,
+                                            len(eligible), origin=(source, target), limit=max_edges)
+                    candidates[target] = eligible
+                matching = _match_degree_slots(candidates, ratio, rng, partition=name,
+                                              source=source, tolerance=tolerance, max_steps=max_steps)
+                for original, replacement in matching:
+                    pair = (source, replacement)
+                    partition_origins[pair] = (source, original)
+                    assigned.add(pair)
+        except SamplingError as error:
+            error.diagnostics["sampling_progress"] = {
+                "completed_partition_counts": {key: len(rows) for key, rows in negatives.items()},
+                "aborted_partition": name,
+                "discarded_partition_records": len(partition_origins),
+            }
+            error.args = (_json.dumps(error.diagnostics, sort_keys=True),)
+            raise
         negatives[name] = sorted(partition_origins)
         origins[name] = partition_origins
     return negatives, {"origins": origins}
@@ -886,12 +877,6 @@ def _sample_degree_matched(groups, pools, ratio, tolerance, seed, max_edges, max
 
 def _verify_sampled_pairs(groups, pools, negatives, ratio, origins=None, retained=None, tolerance=None):
     """Check endpoint pools, uniqueness, quotas, and any per-origin degree constraint."""
-    if set(negatives) != set(_PARTITIONS):
-        raise ValueError("negatives must contain train, validation and test partitions")
-    if origins is not None and set(origins) != set(_PARTITIONS):
-        raise ValueError("origins must contain train, validation and test partitions")
-    if retained is not None and set(retained) != set(_PARTITIONS):
-        raise ValueError("retained must contain train, validation and test partitions")
     seen = set()
     for name, sources in groups.items():
         expected = _collections.Counter()
@@ -1002,7 +987,8 @@ def sample_dissimilarity_partitions(
     Supply the same record lists and endpoint fields as for `sample_partitions`.
     `allowed_targets` maps each partition to a dictionary from every positive
     source in that partition to a collection of its eligible target IDs,
-    such as a set. The caller interprets similarity evidence and supplies
+    such as a set. A callable taking a partition and source may supply
+    eligible targets on demand. The caller interprets similarity evidence and supplies
     the resulting eligibility. Candidates must also occur in the local
     target pool and cannot be any known positive.
 
@@ -1040,59 +1026,6 @@ def sample_dissimilarity_partitions(
     _verify_sampled_pairs(groups, pools, negatives, ratio, diagnostics.get("origins"),
                           diagnostics.get("retained"))
     return negatives, diagnostics
-
-
-def negative_sampling_availability(
-    partitions, known_positive_records, *, allowed_targets=None, group_by="pair",
-    source_key="source", target_key="target", negatives_per_positive=1,
-):
-    """Report candidate counts and exact joint capacity for shared source pools.
-
-    Supply the record lists and endpoint fields from `sample_partitions`.
-    Omit `allowed_targets` for random sampling or supply the eligibility
-    collections used by `sample_dissimilarity_partitions`. Quotas count
-    unique positive pairs. Degree matching has per-origin candidate
-    lists and uses a separate assignment check.
-
-    Return a dictionary with per-partition counts by source and a
-    `joint` report containing the feasibility flag and the partition
-    subsets whose required quotas exceed their combined candidate pools.
-    """
-    ratio = negatives_per_positive
-    _sampling_parameters(ratio)
-    known, groups = _sampling_context(
-        partitions, known_positive_records, group_by, source_key, target_key
-    )
-    return _sampling_availability(groups, _candidate_pools(known, groups, allowed_targets), ratio)
-
-
-def verify_sampled_negatives(
-    partitions, known_positive_records, negatives, *, allowed_targets=None,
-    origins=None, retained=None, degree_tolerance=None, group_by="pair",
-    source_key="source", target_key="target", negatives_per_positive=1,
-):
-    """Verify partitioned negative endpoint pairs against the original inputs.
-
-    Use the same record lists, endpoint fields, grouping, and ratio as
-    the sampler. `negatives` maps partitions to lists of endpoint
-    tuples. For similarity-constrained negatives, supply the same
-    `allowed_targets`. When available, pass the sampler's `origins`
-    and `retained` diagnostics to check per-origin quotas and filtered
-    groups. Degree matching requires `origins` and the degree tolerance.
-
-    Return `None` on success. Raise `ValueError` for a duplicate or
-    ineligible pair, an invalid origin, or a quota mismatch.
-    """
-    if degree_tolerance is not None and origins is None:
-        raise ValueError("degree matching verification requires origins")
-    tolerance = 0 if degree_tolerance is None else degree_tolerance
-    ratio = negatives_per_positive
-    _sampling_parameters(ratio, degree_tolerance=tolerance)
-    known, groups = _sampling_context(
-        partitions, known_positive_records, group_by, source_key, target_key
-    )
-    pools = _candidate_pools(known, groups, allowed_targets)
-    _verify_sampled_pairs(groups, pools, negatives, ratio, origins, retained, degree_tolerance)
 
 
 def _augment_slot(root, candidates, owners, assignments, work_left, *, shared=False):
@@ -1149,7 +1082,14 @@ def _augment_slot(root, candidates, owners, assignments, work_left, *, shared=Fa
 
 
 def _match_degree_slots(candidates, ratio, rng, *, partition, source, tolerance, max_steps):
-    """Match every positive target's slots using seeded augmenting paths."""
+    """Assign `ratio` distinct replacement targets to each positive target.
+
+    `candidates` maps original targets to ordered candidate lists.
+    `rng` is a Random instance. The partition, source and degree
+    tolerance identify the search in diagnostics. `max_steps` caps
+    candidate visits. Return sorted (original, replacement) pairs.
+    Raise `SamplingError` on an infeasible match or a search limit.
+    """
     slots = [(target, index) for target in sorted(candidates) for index in range(ratio)]
     rng.shuffle(slots)
     ordered = {}
@@ -1175,7 +1115,18 @@ def _match_degree_slots(candidates, ratio, rng, *, partition, source, tolerance,
 
 
 def _retain_degree_groups(order, candidates, ratio, *, source, tolerance, max_steps):
-    """Commit assignments one positive group at a time, rolling back failed groups."""
+    """Assign complete positive groups to distinct targets in the given order.
+
+    `order` lists (partition, original target) groups. `candidates`
+    maps each group to an ordered list of eligible targets. Commit
+    all `ratio` slots for a group or roll back the tentative assignment.
+    The source and tolerance identify failures, and `max_steps` caps
+    candidate visits.
+
+    Return the retained groups, dropped-group diagnostics, a mapping
+    from (group, slot) to target, and the work performed. Exceeding
+    the work budget raises `SamplingError`.
+    """
     owners, assignments = {}, {}
     retained, dropped = [], []
     remaining = max_steps
@@ -1211,7 +1162,15 @@ def _retain_degree_groups(order, candidates, ratio, *, source, tolerance, max_st
 
 
 def _assign_shared_pool_slots(pools, demand, rng, *, source, max_steps):
-    """Fill each partition quota, reassigning targets along paths as needed."""
+    """Fill feasible partition quotas, reassigning targets when needed.
+
+    `pools` maps partitions to sets of eligible targets. `demand` maps
+    the same partitions to their nonnegative quotas. Supply a Random
+    instance, source ID for diagnostics, and a work budget.
+
+    Return a partition-to-assigned-target-set mapping and the work
+    performed. Raise `SamplingError` if the search exceeds its budget.
+    """
     names = sorted(pools)
     decks = {name: sorted(pools[name]) for name in names}
     for name in names:
@@ -1279,33 +1238,35 @@ def _groups_by_source(groups):
     return by_source
 
 
-def _filtered_result(kept, origins, dropped):
-    """Return ordered endpoint pairs and the retained and dropped group details."""
-    return {name: sorted(origins[name]) for name in _PARTITIONS}, dict(
-        retained=kept, origins=origins, dropped=dropped,
-    )
-
-
 def _sample_filtered_degree(groups, pools, ratio, tolerance, seed, max_edges, max_steps):
     """Retain degree-matched positive groups that fit a joint assignment."""
     degrees = {
         name: _collections.Counter(target for targets in sources.values() for target in targets)
         for name, sources in groups.items()
     }
+    degree_pools = {
+        name: {
+            degree: {target for target, other_degree in values.items()
+                     if abs(other_degree - degree) / degree <= tolerance}
+            for degree in set(values.values())
+        }
+        for name, values in degrees.items()
+    }
     kept = {name: set() for name in _PARTITIONS}
     origins = {name: {} for name in _PARTITIONS}
     dropped = {name: [] for name in _PARTITIONS}
+    order_indices, anchors = {}, {}
     for source, source_groups in sorted(_groups_by_source(groups).items()):
         rng = random.Random(_sampling_seed(seed, "drop:" + source))
         order = sorted(source_groups)
         rng.shuffle(order)
+        order_indices[source] = {group: index for index, group in enumerate(order)}
         candidates, neighborhoods, size = {}, {}, 0
         for name, target in order:
             degree = degrees[name][target]
             key = name, degree
             if key not in neighborhoods:
-                eligible = sorted(other for other in pools(name, source)
-                                  if abs(degrees[name][other] - degree) / degree <= tolerance)
+                eligible = sorted(pools(name, source) & degree_pools[name][degree])
                 rng.shuffle(eligible)
                 neighborhoods[key] = eligible
             eligible = neighborhoods[key]
@@ -1314,16 +1275,21 @@ def _sample_filtered_degree(groups, pools, ratio, tolerance, seed, max_edges, ma
             if size > max_edges:
                 raise SamplingError("resource_limit", name, source, ratio, len(eligible),
                                     origin=(source, target), limit=max_edges)
-        retained, rejected, matching, _ = _retain_degree_groups(
+        retained, rejected, matching, steps = _retain_degree_groups(
             order, candidates, ratio, source=source, tolerance=tolerance, max_steps=max_steps
         )
+        anchors[source] = dict(original_groups=len(order), retained_groups=len(retained),
+                               dropped_groups=len(rejected), logical_edges_plus_slots=size,
+                               search_steps=steps, seed=_sampling_seed(seed, "drop:" + source))
         for drop in rejected:
             dropped[drop["partition"]].append(drop)
         for name, target in retained:
             kept[name].add((source, target))
         for ((name, target), _), replacement in matching.items():
             origins[name][source, replacement] = (source, target)
-    return _filtered_result(kept, origins, dropped)
+    return {name: sorted(origins[name]) for name in _PARTITIONS}, dict(
+        retained=kept, origins=origins, dropped=dropped, order_indices=order_indices, anchors=anchors,
+    )
 
 
 def _sample_filtered_shared(groups, pools, ratio, seed, max_edges, max_steps):
@@ -1331,11 +1297,13 @@ def _sample_filtered_shared(groups, pools, ratio, seed, max_edges, max_steps):
     kept = {name: set() for name in _PARTITIONS}
     origins = {name: {} for name in _PARTITIONS}
     dropped = {name: [] for name in _PARTITIONS}
+    order_indices, anchors = {}, {}
     for source, source_groups in sorted(_groups_by_source(groups).items()):
         # Seed namespace is retained for compatibility with vhxbench draws.
         rng = random.Random(_sampling_seed(seed, "dissimilarity-drop:" + source))
         order = sorted(source_groups)
         rng.shuffle(order)
+        order_indices[source] = {group: index for index, group in enumerate(order)}
         active = {name: pools(name, source) for name in _PARTITIONS if source in groups[name]}
         capacities = _subset_capacities(active)
         demand = dict.fromkeys(active, 0)
@@ -1357,6 +1325,7 @@ def _sample_filtered_shared(groups, pools, ratio, seed, max_edges, max_steps):
                 dropped[name].append(dict(
                     details, reason="combined_assignment_constraint", witness_partitions=names,
                     witness_required_slots=required, witness_candidate_union=capacity,
+                    tentative_retained_group_counts={key: count // ratio for key, count in demand.items()},
                 ))
                 demand[name] -= ratio
                 continue
@@ -1367,11 +1336,18 @@ def _sample_filtered_shared(groups, pools, ratio, seed, max_edges, max_steps):
         if pool_size + sum(demand.values()) > max_edges:
             raise SamplingError("resource_limit", next(iter(active)), source, sum(demand.values()),
                                 pool_size, limit=max_edges)
-        allocated, _ = _assign_shared_pool_slots(active, demand, rng, source=source, max_steps=max_steps)
+        allocated, steps = _assign_shared_pool_slots(active, demand, rng, source=source, max_steps=max_steps)
+        retained_counts = {name: len(targets) for name, targets in retained.items()}
+        total_retained = sum(retained_counts.values())
+        anchors[source] = dict(original_groups=len(order), retained_groups=total_retained,
+                               dropped_groups=len(order) - total_retained, retained_by_partition=retained_counts,
+                               shared_candidates_plus_slots=pool_size + sum(demand.values()), assignment_work=steps)
         for name, targets in retained.items():
             replacements = sorted(allocated[name])
             rng.shuffle(replacements)
             for index, target in enumerate(targets):
                 for replacement in replacements[index * ratio : (index + 1) * ratio]:
                     origins[name][source, replacement] = (source, target)
-    return _filtered_result(kept, origins, dropped)
+    return {name: sorted(origins[name]) for name in _PARTITIONS}, dict(
+        retained=kept, origins=origins, dropped=dropped, order_indices=order_indices, anchors=anchors,
+    )
