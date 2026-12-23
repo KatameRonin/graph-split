@@ -10,6 +10,7 @@ import functools as _functools
 import hashlib as _hashlib
 import json as _json
 import math as _math
+import operator as _operator
 
 def remove_dups(df, graph_type='undirected'):
     """Keep the first row for each edge in a DataFrame.
@@ -528,6 +529,41 @@ def _record_pairs(records, source_key, target_key):
     return pairs
 
 
+def split_units(units, fractions=(0.8, 0.1, 0.1), seed=42):
+    """Split sorted unique units into train, validation, and test lists.
+
+    Reserve test first, then validation from the remaining units. Use the
+    same seed at both stages and raise if any partition would be empty.
+    Units must be hashable and sortable.
+    """
+    try:
+        fractions = tuple(float(value) for value in fractions)
+    except (TypeError, ValueError) as error:
+        raise ValueError("fractions must contain three positive numbers summing to one") from error
+    if (
+        len(fractions) != 3
+        or any(not 0 < value < 1 for value in fractions)
+        or not _math.isclose(sum(fractions), 1.0, rel_tol=0, abs_tol=1e-12)
+    ):
+        raise ValueError("fractions must contain three positive numbers summing to one")
+    if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2**32:
+        raise ValueError("seed must be an integer in [0, 2**32)")
+    units = sorted(set(units))
+    train_fraction, validation_fraction, test_fraction = fractions
+    try:
+        remaining, test = train_test_split(units, test_size=test_fraction, random_state=seed)
+        train, validation = train_test_split(
+            remaining, test_size=validation_fraction / (train_fraction + validation_fraction),
+            random_state=seed,
+        )
+    except ValueError as error:
+        raise ValueError(
+            f"insufficient input: {len(units)} unique splitting units cannot "
+            f"produce nonempty train/validation/test with {fractions}"
+        ) from error
+    return dict(zip(_PARTITIONS, (train, validation, test)))
+
+
 def split_records(
     records, *, group_by="pair", source_key="source", target_key="target",
     fractions=(0.8, 0.1, 0.1), seed=42,
@@ -557,19 +593,6 @@ def split_records(
     pairs = _record_pairs(records, source_key, target_key)
     if group_by not in ("pair", "source", "target"):
         raise ValueError("group_by must be pair, source, or target")
-    try:
-        fractions = tuple(float(value) for value in fractions)
-    except (TypeError, ValueError) as error:
-        raise ValueError("fractions must contain three positive numbers summing to one") from error
-    if (
-        len(fractions) != 3
-        or any(not 0 < value < 1 for value in fractions)
-        or not _math.isclose(sum(fractions), 1.0, rel_tol=0, abs_tol=1e-12)
-    ):
-        raise ValueError("fractions must contain three positive numbers summing to one")
-    if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2**32:
-        raise ValueError("seed must be an integer in [0, 2**32)")
-
     positions_by_pair = _collections.defaultdict(list)
     for position, pair in enumerate(pairs):
         positions_by_pair[pair].append(position)
@@ -578,21 +601,9 @@ def split_records(
         pair: pair if group_by == "pair" else pair[endpoint_index]
         for pair in positions_by_pair
     }
-    units = sorted(set(group_by_pair.values()))
-    train_fraction, validation_fraction, test_fraction = fractions
-    try:
-        remaining, test = train_test_split(units, test_size=test_fraction, random_state=seed)
-        train, validation = train_test_split(
-            remaining, test_size=validation_fraction / (train_fraction + validation_fraction),
-            random_state=seed,
-        )
-    except ValueError as error:
-        raise ValueError(
-            f"insufficient input: {len(units)} unique splitting units cannot "
-            f"produce nonempty train/validation/test with {fractions}"
-        ) from error
+    partitions = split_units(group_by_pair.values(), fractions, seed)
     partition_by_group = {
-        group: name for name, groups in zip(_PARTITIONS, (train, validation, test))
+        group: name for name, groups in partitions.items()
         for group in groups
     }
     indices = {name: [] for name in _PARTITIONS}
@@ -679,7 +690,7 @@ class SamplingError(ValueError):
         super().__init__(_json.dumps(self.diagnostics, sort_keys=True))
 
 
-def _sampling_seed(seed, name):
+def sampling_seed(seed, name):
     """Return the stable seed for a partition or a named source-level draw."""
     digest = _hashlib.sha256(f"{seed}:{name}".encode()).digest()
     return int.from_bytes(digest[:8], "big")
@@ -750,8 +761,8 @@ def _candidate_pools(known, groups, allowed_targets):
     for source, target in known:
         known_targets[source].add(target)
     if allowed_targets is not None and not callable(allowed_targets):
-        if set(allowed_targets) != set(_PARTITIONS) or any(
-            set(allowed_targets[name]) != set(groups[name]) for name in _PARTITIONS
+        if set(allowed_targets) != set(groups) or any(
+            set(allowed_targets[name]) != set(groups[name]) for name in groups
         ):
             raise ValueError("allowed_targets must cover every source in every partition")
         for sources in allowed_targets.values():
@@ -777,14 +788,19 @@ def _candidate_pools(known, groups, allowed_targets):
     return candidates
 
 
-def _subset_capacities(pools):
-    """Return candidate-union capacities for every nonempty partition subset."""
+def subset_capacities(pools, *, count=len):
+    """Return candidate-union capacities for every nonempty partition subset.
+
+    Pools are sets, or another representation supporting union via `|`.
+    For bit masks, supply a count function that counts the populated bits.
+    Subsets follow the input mapping's order.
+    """
     names = list(pools)
     capacities = []
     for mask in range(1, 1 << len(names)):
         subset = [name for index, name in enumerate(names) if mask & (1 << index)]
-        union = set().union(*(pools[name] for name in subset))
-        capacities.append((subset, len(union)))
+        union = _functools.reduce(_operator.or_, (pools[name] for name in subset))
+        capacities.append((subset, count(union)))
     return capacities
 
 
@@ -799,7 +815,7 @@ def _sampling_availability(groups, pools, ratio):
         }
     for source in sorted(set().union(*(set(sources) for sources in groups.values()))):
         active = {name: pools(name, source) for name in _PARTITIONS if source in groups[name]}
-        for names, available in _subset_capacities(active):
+        for names, available in subset_capacities(active):
             required = sum(partitions[name][source]["required"] for name in names)
             if available < required:
                 violations.append(dict(source=source, partitions=names, required=required,
@@ -807,27 +823,63 @@ def _sampling_availability(groups, pools, ratio):
     return dict(partitions=partitions, joint=dict(feasible=not violations, violations=violations))
 
 
+def _draw_partition(name, sources, pools, ratio, seed, assigned):
+    """Draw one partition's fixed-source negatives using frozen candidate pools."""
+    negatives = []
+    for source, targets in sources.items():
+        candidates = sorted(target for target in pools(name, source)
+                            if (source, target) not in assigned)
+        required = ratio * len(targets)
+        if len(candidates) < required:
+            raise SamplingError("insufficient_candidates", name, source, required, len(candidates))
+        negatives.extend(
+            (source, target) for target in random.Random(seed).sample(candidates, required)
+        )
+    return negatives
+
+
+def sample_random_pairs(positive_pairs, known_positive_pairs, *, negatives_per_positive=1,
+                        seed=42, excluded_pairs=(), allowed_targets=None, partition="provided_records"):
+    """Sample one partition of ordered endpoint pairs without replacement.
+
+    Inputs are collections of hashable `(source, target)` tuples. The known
+    positives must include the partition pairs. Quotas count distinct positive
+    pairs, and candidate targets must occur in this partition. Supply previous
+    negative pairs via `excluded_pairs` and optionally limit candidates with
+    `allowed_targets(source)`, a callable returning eligible target IDs.
+    Return sampled endpoint tuples; raise SamplingError on a shortage.
+    """
+    _sampling_parameters(negatives_per_positive, seed)
+    pairs, known = set(positive_pairs), set(known_positive_pairs)
+    if not pairs or not pairs <= known:
+        raise ValueError("partition positives must be included in complete known positives")
+    sources = _collections.defaultdict(list)
+    for source, target in sorted(pairs):
+        sources[source].append(target)
+    def restrictions(name, source):
+        return allowed_targets(source)
+
+    pools = _candidate_pools(known, {partition: sources},
+                             restrictions if allowed_targets is not None else None)
+    return _draw_partition(partition, sources, pools, negatives_per_positive, seed, set(excluded_pairs))
+
+
 def _sample_shared_pools(groups, pools, ratio, seed):
     """Draw fixed-source negatives in partition order and report joint capacity."""
     availability = _sampling_availability(groups, pools, ratio)
     result, assigned = {}, set()
     for name, sources in groups.items():
-        partition_seed = _sampling_seed(seed, name) % 2**32
-        negatives = []
-        for source, targets in sources.items():
-            candidates = sorted(target for target in pools(name, source)
-                                if (source, target) not in assigned)
-            required = ratio * len(targets)
-            if len(candidates) < required:
-                feasible = availability["joint"]["feasible"]
-                kind = "sequential_assignment_failure" if feasible else "insufficient_candidates"
-                error = SamplingError(kind, name, source, required, len(candidates),
-                                      joint_mathematically_feasible=feasible)
-                error.availability = availability
-                raise error
-            negatives.extend(
-                (source, target) for target in random.Random(partition_seed).sample(candidates, required)
-            )
+        partition_seed = sampling_seed(seed, name) % 2**32
+        try:
+            negatives = _draw_partition(name, sources, pools, ratio, partition_seed, assigned)
+        except SamplingError as shortage:
+            info = shortage.diagnostics
+            feasible = availability["joint"]["feasible"]
+            kind = "sequential_assignment_failure" if feasible else "insufficient_candidates"
+            error = SamplingError(kind, name, info["source"], info["requested_count"],
+                                  info["available_candidate_count"], joint_mathematically_feasible=feasible)
+            error.availability = availability
+            raise error from shortage
         result[name] = negatives
         assigned.update(negatives)
     return result, {"availability": availability}
@@ -837,7 +889,7 @@ def _sample_degree_matched(groups, pools, ratio, tolerance, seed, max_edges, max
     """Match each positive target to distinct negative targets of similar degree."""
     negatives, origins, assigned = {}, {}, set()
     for name, sources in groups.items():
-        rng = random.Random(_sampling_seed(seed, name))
+        rng = random.Random(sampling_seed(seed, name))
         degrees = _collections.Counter(target for targets in sources.values() for target in targets)
         partition_origins = {}
         try:
@@ -1257,7 +1309,7 @@ def _sample_filtered_degree(groups, pools, ratio, tolerance, seed, max_edges, ma
     dropped = {name: [] for name in _PARTITIONS}
     order_indices, anchors = {}, {}
     for source, source_groups in sorted(_groups_by_source(groups).items()):
-        rng = random.Random(_sampling_seed(seed, "drop:" + source))
+        rng = random.Random(sampling_seed(seed, "drop:" + source))
         order = sorted(source_groups)
         rng.shuffle(order)
         order_indices[source] = {group: index for index, group in enumerate(order)}
@@ -1280,7 +1332,7 @@ def _sample_filtered_degree(groups, pools, ratio, tolerance, seed, max_edges, ma
         )
         anchors[source] = dict(original_groups=len(order), retained_groups=len(retained),
                                dropped_groups=len(rejected), logical_edges_plus_slots=size,
-                               search_steps=steps, seed=_sampling_seed(seed, "drop:" + source))
+                               search_steps=steps, seed=sampling_seed(seed, "drop:" + source))
         for drop in rejected:
             dropped[drop["partition"]].append(drop)
         for name, target in retained:
@@ -1300,12 +1352,12 @@ def _sample_filtered_shared(groups, pools, ratio, seed, max_edges, max_steps):
     order_indices, anchors = {}, {}
     for source, source_groups in sorted(_groups_by_source(groups).items()):
         # Seed namespace is retained for compatibility with vhxbench draws.
-        rng = random.Random(_sampling_seed(seed, "dissimilarity-drop:" + source))
+        rng = random.Random(sampling_seed(seed, "dissimilarity-drop:" + source))
         order = sorted(source_groups)
         rng.shuffle(order)
         order_indices[source] = {group: index for index, group in enumerate(order)}
         active = {name: pools(name, source) for name in _PARTITIONS if source in groups[name]}
-        capacities = _subset_capacities(active)
+        capacities = subset_capacities(active)
         demand = dict.fromkeys(active, 0)
         retained = {name: [] for name in active}
         for index, (name, target) in enumerate(order):
